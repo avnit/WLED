@@ -89,7 +89,8 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
   JsonArray nw_ins = nw["ins"];
   if (!nw_ins.isNull()) {
     // as password are stored separately in wsec.json when reading configuration vector resize happens there, but for dynamic config we need to resize if necessary
-    if (nw_ins.size() > 1 && nw_ins.size() > multiWiFi.size()) multiWiFi.resize(nw_ins.size()); // resize constructs objects while resizing
+    size_t newSize = min((size_t)WLED_MAX_WIFI_COUNT, nw_ins.size()); // cap at WLED_MAX_WIFI_COUNT (prevent oversizing when too many Wi-Fi entries)
+    if (newSize > multiWiFi.size()) multiWiFi.resize(newSize);        // resize constructs objects while resizing
     for (JsonObject wifi : nw_ins) {
       JsonArray ip = wifi["ip"];
       JsonArray gw = wifi["gw"];
@@ -411,7 +412,15 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
     for (JsonObject btn : hw_btn_ins) {
       uint8_t type = btn["type"] | BTN_TYPE_NONE;
       int8_t  pin  = btn["pin"][0] | -1;
+      bool validPin = false;
+      #ifdef ESP8266
+      if (type == BTN_TYPE_ANALOG || type == BTN_TYPE_ANALOG_INVERTED) {
+        pin = -1; // ESP8266 only has A0, handled without PinManager
+        validPin = true;
+      } else
+      #endif
       if (pin > -1 && PinManager::allocatePin(pin, false, PinOwner::Button)) {
+        validPin = true;
         #ifdef ARDUINO_ARCH_ESP32
         // ESP32 only: check that analog button pin is a valid ADC gpio
         if ((type == BTN_TYPE_ANALOG) || (type == BTN_TYPE_ANALOG_INVERTED)) {
@@ -450,6 +459,8 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
             #endif
           }
         }
+      }
+      if (validPin) {
         JsonArray hw_btn_ins_0_macros = btn["macros"];
         uint8_t press       = hw_btn_ins_0_macros[0] | 0;
         uint8_t longPress   = hw_btn_ins_0_macros[1] | 0;
@@ -472,6 +483,12 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
     buttons.clear(); // clear existing buttons (just in case)
     for (size_t s = 0; s < WLED_MAX_BUTTONS && s < numPins; s++) {
       type = defTypes[s < numTypes ? s : numTypes - 1]; // use last known type to set current type if types less than pins
+      #ifdef ESP8266
+      if (type == BTN_TYPE_ANALOG || type == BTN_TYPE_ANALOG_INVERTED) {
+        buttons.emplace_back(-1, type); // ESP8266 only has A0, handled without PinManager
+        continue;
+      }
+      #endif
       if (type == BTN_TYPE_NONE || defPins[s] < 0 || !PinManager::allocatePin(defPins[s], false, PinOwner::Button)) {
         if (buttons.size() == 0) buttons.emplace_back(-1, BTN_TYPE_NONE); // add disabled button to vector (so we have at least one button defined)
         continue; // pin not available or invalid, skip configuring this GPIO
@@ -853,21 +870,29 @@ void resetConfig() {
 }
 
 bool deserializeConfigFromFS() {
-  [[maybe_unused]] bool success = deserializeConfigSec();
+  (void) deserializeConfigSec(); // success/failure is ignored intentionally. We need to read cfg.json even when wsec.json has errors.
 
   if (!requestJSONBufferLock(JSON_LOCK_CFG_DES)) return false;
 
   DEBUG_PRINTLN(F("Reading settings from /cfg.json..."));
 
-  success = readObjectFromFile(s_cfg_json, nullptr, pDoc);
+  bool success = readObjectFromFile(s_cfg_json, nullptr, pDoc);
+  if (!success) pDoc->clear(); // corrupted → same as missing: seed defaults
 
+  bool overflowed = pDoc->overflowed(); // overflow drops data from the end of the cfg, e.g. usermod settings
+  if (overflowed) {
+    DEBUG_PRINTLN(F("cfg.json exceeds JSON buf, partial read!"));
+    errorFlag = ERR_JSON;
+  }
   // NOTE: This routine deserializes *and* applies the configuration
   //       Therefore, must also initialize ethernet from this function
   JsonObject root = pDoc->as<JsonObject>();
   bool needsSave = deserializeConfig(root, true);
   releaseJSONBufferLock();
 
-  return needsSave;
+  // not saving when overflowed is a matter of preference, even saving partial could lead to an overflow at next read
+  // in case of overflow, preserve the complete cfg.json on disk until manual save
+  return needsSave && !overflowed;
 }
 
 void serializeConfigToFS() {
@@ -1366,7 +1391,7 @@ bool deserializeConfigSec() {
   if (!requestJSONBufferLock(JSON_LOCK_CFG_SEC_DES)) return false;
 
   bool success = readObjectFromFile(s_wsec_json, nullptr, pDoc);
-  if (!success) {
+  if (!success || pDoc->size() < 1) { // reject if corrupted or empty
     releaseJSONBufferLock();
     return false;
   }
@@ -1376,7 +1401,8 @@ bool deserializeConfigSec() {
   size_t n = 0;
   JsonArray nw_ins = root["nw"]["ins"];
   if (!nw_ins.isNull()) {
-    if (nw_ins.size() > 1 && nw_ins.size() > multiWiFi.size()) multiWiFi.resize(nw_ins.size()); // resize constructs objects while resizing
+    size_t newSize = min((size_t)WLED_MAX_WIFI_COUNT, nw_ins.size()); // cap at WLED_MAX_WIFI_COUNT (prevent oversizing when too many Wi-Fi entries)
+    if (newSize > multiWiFi.size()) multiWiFi.resize(newSize);        // resize constructs objects while resizing
     for (JsonObject wifi : nw_ins) {
       char pw[65] = "";
       getStringFromJson(pw, wifi["psk"], 65);
